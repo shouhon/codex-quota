@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-const version = "0.1.0"
+const version = "0.2.0"
 const usage = `codex-quota status [--json]
 codex-quota check --min-remaining 0..100 [--json]
 codex-quota --version
