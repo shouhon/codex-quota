@@ -1,0 +1,15 @@
+/dist/
+/bin/
+/.workscope/
+/.checkstamp/
+/.agents/
+/codex-quota
+/codex-quota-cli-proposal-*.md
+*.exe
+*.test
+*.out
+*.log
+.env*
+go.work*
+.idea/
+.vscode/
