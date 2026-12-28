@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,24 +10,48 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 )
 
-var invalid = errors.New("app-server の応答が無効です")
+var (
+	errNotFound        = errors.New("Codex CLIが見つかりません")
+	errStart           = errors.New("Codex app-serverを起動できません")
+	errTimeout         = errors.New("Codex app-serverの応答がタイムアウトしました")
+	errServerError     = errors.New("Codex app-serverがエラーを返しました")
+	errInvalidResponse = errors.New("Codex app-serverの応答を解釈できません")
+)
 
-// npm の起動スクリプトを経由せず、終了を管理できる本体を直接起動する。
+// npmの起動スクリプトを経由せず、終了を管理できる本体を直接起動する。
 func executable() (string, error) {
-	path, err := exec.LookPath("codex")
-	if err != nil || runtime.GOOS != "windows" || filepath.Ext(path) == ".exe" {
-		return path, err
+	return resolveExecutable(runtime.GOOS, exec.LookPath)
+}
+
+func resolveExecutable(goos string, lookPath func(string) (string, error)) (string, error) {
+	path, err := lookPath("codex")
+	if err != nil {
+		return "", errNotFound
 	}
-	base := filepath.Join(filepath.Dir(path), "node_modules", "@openai", "codex", "node_modules", "@openai", "codex-win32-x64", "vendor", "x86_64-pc-windows-msvc")
-	for _, dir := range []string{"bin", "codex"} {
-		if p, e := exec.LookPath(filepath.Join(base, dir, "codex.exe")); e == nil {
-			return p, nil
+	if goos != "windows" || strings.EqualFold(filepath.Ext(path), ".exe") {
+		return path, nil
+	}
+	dir := filepath.Dir(path)
+	bases := []string{
+		filepath.Join(dir, "node_modules", "@openai", "codex", "node_modules", "@openai", "codex-win32-x64", "vendor", "x86_64-pc-windows-msvc"),
+		filepath.Join(dir, "node_modules", "@openai", "codex-win32-x64", "vendor", "x86_64-pc-windows-msvc"),
+	}
+	for _, base := range bases {
+		for _, sub := range []string{"bin", "codex"} {
+			if p, e := lookPath(filepath.Join(base, sub, "codex.exe")); e == nil {
+				return p, nil
+			}
 		}
 	}
-	return exec.LookPath("codex.exe")
+	p, err := lookPath("codex.exe")
+	if err != nil {
+		return "", errNotFound
+	}
+	return p, nil
 }
 
 func readLimits(ctx context.Context) (limits, error) {
@@ -34,29 +59,47 @@ func readLimits(ctx context.Context) (limits, error) {
 	if err != nil {
 		return limits{}, err
 	}
-	return query(exec.CommandContext(ctx, path, "app-server"))
+	data, err := query(exec.CommandContext(ctx, path, "app-server"))
+	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return limits{}, errTimeout
+	}
+	return data, err
 }
 
 func query(cmd *exec.Cmd) (limits, error) {
+	if cmd.WaitDelay == 0 {
+		cmd.WaitDelay = time.Second
+	}
 	in, err := cmd.StdinPipe()
 	if err != nil {
-		return limits{}, err
+		return limits{}, errStart
 	}
-	defer in.Close()
 	out, err := cmd.StdoutPipe()
 	if err != nil {
-		return limits{}, err
+		_ = in.Close()
+		return limits{}, errStart
 	}
-	defer out.Close()
 	if err = cmd.Start(); err != nil {
-		return limits{}, err
+		_ = in.Close()
+		return limits{}, errStart
 	}
 	data, err := exchange(out, in)
-	in.Close()
-	out.Close()
-	timer := time.AfterFunc(time.Second, func() { cmd.Process.Kill() })
+	_ = in.Close()
+	waitDone := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(waitDone)
+	}()
+	timer := time.NewTimer(time.Second)
 	defer timer.Stop()
-	cmd.Wait()
+	select {
+	case <-waitDone:
+	case <-timer.C:
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		<-waitDone
+	}
 	return data, err
 }
 
@@ -84,14 +127,18 @@ func exchange(reader io.Reader, writer io.Writer) (limits, error) {
 
 func response(s *bufio.Scanner, id int, target any) error {
 	for s.Scan() {
+		line := bytes.TrimSpace(s.Bytes())
+		if len(line) == 0 {
+			continue
+		}
 		var msg struct {
 			ID     json.RawMessage
 			Method string
 			Error  json.RawMessage
 			Result json.RawMessage
 		}
-		if json.Unmarshal(s.Bytes(), &msg) != nil {
-			return invalid
+		if json.Unmarshal(line, &msg) != nil {
+			return errInvalidResponse
 		}
 		if msg.Method != "" {
 			continue
@@ -100,10 +147,15 @@ func response(s *bufio.Scanner, id int, target any) error {
 		if json.Unmarshal(msg.ID, &got) != nil || got != id {
 			continue
 		}
-		if msg.Error != nil || len(msg.Result) == 0 || msg.Result[0] != '{' || json.Unmarshal(msg.Result, target) != nil {
-			return invalid
+		errBytes := bytes.TrimSpace(msg.Error)
+		if len(errBytes) > 0 && !bytes.Equal(errBytes, []byte("null")) {
+			return errServerError
+		}
+		resBytes := bytes.TrimSpace(msg.Result)
+		if len(resBytes) == 0 || resBytes[0] != '{' || json.Unmarshal(resBytes, target) != nil {
+			return errInvalidResponse
 		}
 		return nil
 	}
-	return invalid
+	return errInvalidResponse
 }

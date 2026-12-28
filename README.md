@@ -1,10 +1,10 @@
 # codex-quota
 
-Codex の5時間枠と週次枠について、残量と次のリセット日時を表示する非公式の Windows x64 用 CLI です。自動処理の開始前に、両方の枠に十分な残量があるか判定できます。
+Codexの5時間枠と週次枠について、残量と次のリセット日時を表示する非公式のWindows x64用CLIです。自動処理を始める前に、両方の枠に十分な残量があるかを判定できます。
 
-## Scoop でインストール
+## Scoopでインストール
 
-Git と [Scoop](https://scoop.sh/) が必要です。利用枠の取得には、ChatGPT でログイン済みの Codex CLI を PATH から起動できるようにしてください。Go は不要です。
+Gitと[Scoop](https://scoop.sh/)が必要です。利用枠を取得するには、ChatGPTでログイン済みのCodex CLIをPATHから起動できる状態にしてください。Goは不要です。
 
 ```powershell
 scoop bucket add codex-quota https://github.com/shouhon/codex-quota
@@ -13,7 +13,7 @@ codex-quota --version
 codex-quota status
 ```
 
-更新は `scoop update` の後に `scoop update codex-quota` を実行します。削除は `scoop uninstall codex-quota`、配布元の登録解除は `scoop bucket rm codex-quota` です。
+更新するときは `scoop update` のあとに `scoop update codex-quota` を実行します。アンインストールは `scoop uninstall codex-quota`、バケットの登録解除は `scoop bucket rm codex-quota` です。
 
 ## 使い方
 
@@ -27,30 +27,30 @@ switch ($LASTEXITCODE) {
 }
 ```
 
-最低残量は 0〜100 の整数で指定します。10 を指定した場合、残りがちょうど 10% なら続行できます。呼び出し側では終了コードが 0 のときだけ処理を開始してください。
+最低残量は0〜100の整数で指定します。10を指定した場合、残りがちょうど10%なら続行できます。呼び出し側では、終了コードが0のときだけ処理を開始してください。
 
 | 終了コード | 意味 |
 | --- | --- |
-| 0 | 両方を取得でき、check では両方が最低残量以上 |
-| 1 | check で少なくとも一方が最低残量未満 |
-| 2 | 取得失敗、情報不足、期限切れ、応答の矛盾などで判定不能 |
+| 0 | 両方の枠を取得でき、checkでは両方とも最低残量以上 |
+| 1 | checkで少なくとも一方の枠が最低残量未満 |
+| 2 | 取得失敗、情報不足、期限切れ、応答の矛盾などで判定できない |
 | 64 | 引数の誤り |
 
-`status` と `check` はどちらも `--json` に対応します。診断は標準エラーへ出力します。応答を解析できない場合や引数エラーでは JSON を出力しません。
+`status` と `check` はどちらも `--json` と `--help` に対応しています。エラーや残量不足のメッセージは標準エラーに出力します。応答を解析できない場合や引数が誤っている場合はJSONを出力しません。
 
-- `schema_version` は 1、`status` は `ok`、`low`、`unknown` のいずれかです。
-- `windows` は5時間、週次の順で、確認できない枠は `null` です。各枠に時間幅（`duration_minutes`）、使用率（`used_percent`）、残量（`remaining_percent`）、リセット日時（`resets_at`）を含みます。
-- 確認日時（`checked_at`）とリセット日時は JSON では UTC、通常表示では端末の現地時刻です。
+- `schema_version` は1、`status` は `ok`・`low`・`unknown` のいずれかです。
+- `windows` は5時間枠、週次枠の順に入り、確認できない枠は `null` になります。各枠には時間幅（`duration_minutes`）、使用率（`used_percent`）、残量（`remaining_percent`）、リセット日時（`resets_at`）が含まれます。
+- 確認日時（`checked_at`）とリセット日時は、JSON出力ではUTC、通常表示では端末の現地時刻で出力されます。
 
 ## 取得方法と制約
 
-[Codex app-server](https://developers.openai.com/codex/app-server/) を標準入出力で起動し、初期化後に `account/rateLimits/read` を1回呼びます。Codex CLI 0.180.0 で確認しました。Windows では PATH 上の codex.exe または npm 版の標準配置にある本体を使います。応答待ちは最大15秒、終了待ちは追加で最大1秒です。
+[Codex app-server](https://developers.openai.com/codex/app-server/)を標準入出力経由で起動し、初期化のあとに `account/rateLimits/read` を1回呼び出します。Codex CLI 0.180.0で動作を確認しています。WindowsではPATH上の `codex.exe`、またはnpmでインストールしたCodex CLI配下の本体を使います。応答待ちは最大15秒、終了待ちは追加で最大1秒です。
 
-認証ファイルを直接読み書きせず、会話の作成や推論の依頼もしません。Codex CLI による通信は必要です。取得時点の表示には丸めや反映の遅れがあり得ます。並行処理や開始後の消費は制御できません。
+認証ファイルを直接読み書きすることはなく、会話の作成や推論の実行も行いません。ただし、Codex CLIによる通信は必要です。表示される数値には丸めや反映の遅れが生じる場合があります。また、並行処理や処理開始後の利用枠消費までは制御できません。
 
 ## 開発と配布
 
-Go 1.25 以上の標準ライブラリだけを使います。テストは実際のアカウントに接続しません。
+Go 1.25以上の標準ライブラリだけを使っています。テストは実際のアカウントに接続しません。
 
 ```powershell
 gofmt -l .
@@ -59,6 +59,6 @@ go test ./...
 go build -trimpath -buildvcs=false -ldflags="-s -w" -o dist/codex-quota.exe .
 ```
 
-版番号は main.go の `version` で管理します。0.x では機能追加と引数・終了コード・JSON の互換性を変える変更でマイナー、修正でパッチを配布前に一度上げます。文書・テストだけの変更では据え置きます。
+バージョン番号は `main.go` の `version` で管理します。0.xの間は、機能の追加や引数・終了コード・JSON出力の互換性を変える変更ではマイナーバージョンを、不具合修正ではパッチバージョンを、配布前に1度上げます。文書やテストだけの変更では据え置きます。
 
-Windows x64 用の実行ファイルだけを `codex-quota-<版>-windows-amd64.zip` に収録し、`--version`、タグ `v<版>`、bucket/codex-quota.json の版・URL・ZIP の SHA-256 を照合します。公開済みの ZIP は差し替えません。不具合時は自動処理を止め、[Releases](https://github.com/shouhon/codex-quota/releases) に旧版があれば展開して実行ファイルを直接指定します。初版では修正版の公開まで利用を停止します。
+配布時はWindows x64用の実行ファイルだけを `codex-quota-<バージョン>-windows-amd64.zip` にまとめ、`--version` の出力、Gitタグ `v<バージョン>`、`bucket/codex-quota.json` の `version`・URL・ZIPのSHA-256が一致することを確認します。公開済みのZIPは差し替えません。不具合が起きた場合は自動処理を止め、[Releases](https://github.com/shouhon/codex-quota/releases)に以前のバージョンがあれば展開して実行ファイルを直接指定してください。初期バージョン（`0.1.0`）には以前のバージョンがないため、修正バージョンが公開されるまで利用を停止します。
