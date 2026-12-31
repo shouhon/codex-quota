@@ -1,12 +1,12 @@
 {
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Codexの5時間枠と週次枠の残量を表示し、指定した最低残量と比較します。",
   "homepage": "https://github.com/shouhon/codex-quota",
   "license": "Unknown",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/shouhon/codex-quota/releases/download/v0.2.0/codex-quota-0.2.0-windows-amd64.zip",
-      "hash": "3e5a54bdc592f90fee45ef1f644f27ca541c291ec2653124d0fc10c933cf7f79"
+      "url": "https://github.com/shouhon/codex-quota/releases/download/v0.2.1/codex-quota-0.2.1-windows-amd64.zip",
+      "hash": "eb4064ea6e1f6c1b3aea035bb1c819db9859d1c4517ea1549bf6938a6b376b70"
     }
   },
   "bin": "codex-quota.exe"
