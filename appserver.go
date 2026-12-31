@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -25,14 +26,26 @@ var (
 
 // npm・pnpm等の起動スクリプトを経由せず、終了を管理できる本体を直接起動する。
 func executable() (string, error) {
-	return resolveExecutable(runtime.GOOS, exec.LookPath, os.ReadFile, filepath.EvalSymlinks)
+	return resolveExecutable(runtime.GOOS, exec.LookPath, os.ReadFile, resolveEntrypoint)
+}
+
+// Windows ではリンクが重なると、実在する codex.js でも EvalSymlinks が失敗する。
+// 空文字列と nil は、実在だけを確認できたため NODE_PATH に限定することを表す。
+func resolveEntrypoint(path string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		if info, statErr := os.Stat(path); statErr == nil && info.Mode().IsRegular() {
+			return "", nil
+		}
+	}
+	return resolved, err
 }
 
 func resolveExecutable(
 	goos string,
 	lookPath func(string) (string, error),
 	readFile func(string) ([]byte, error),
-	evalSymlinks func(string) (string, error),
+	resolveJS func(string) (string, error),
 ) (string, error) {
 	path, err := lookPath("codex")
 	if err != nil {
@@ -41,32 +54,15 @@ func resolveExecutable(
 	if goos != "windows" || strings.EqualFold(filepath.Ext(path), ".exe") {
 		return path, nil
 	}
-	dir := filepath.Dir(path)
-	if p, ok := findCodexInNodeModules(filepath.Join(dir, "node_modules"), lookPath); ok {
-		return p, nil
-	}
+	// 読み取れない場合も、従来の npm の配置を確認する。
+	launch := launcher{nodePath: "node_modules"}
 	if readFile != nil {
 		if raw, err := readFile(path); err == nil {
-			script := string(raw)
-			for _, nmDir := range scriptNodeModulesDirs(script, dir) {
-				if p, ok := findCodexInNodeModules(nmDir, lookPath); ok {
-					return p, nil
-				}
-			}
-			for _, jsPath := range scriptCodexJSPaths(script, dir) {
-				candidates := []string{jsPath}
-				if evalSymlinks != nil {
-					if resolved, err := evalSymlinks(jsPath); err == nil && resolved != "" && resolved != jsPath {
-						candidates = append(candidates, resolved)
-					}
-				}
-				for _, candidate := range candidates {
-					if p, ok := findCodexFromEntrypoint(candidate, lookPath); ok {
-						return p, nil
-					}
-				}
-			}
+			launch = parseLauncher(string(raw))
 		}
+	}
+	if p, ok := launch.findCodex(filepath.Dir(path), lookPath, resolveJS); ok {
+		return p, nil
 	}
 	p, err := lookPath("codex.exe")
 	if err != nil {
@@ -75,17 +71,43 @@ func resolveExecutable(
 	return p, nil
 }
 
-func findCodexInNodeModules(nmDir string, lookPath func(string) (string, error)) (string, bool) {
-	bases := []string{
-		filepath.Join(nmDir, "@openai", "codex", "node_modules", "@openai", "codex-win32-x64", "vendor", "x86_64-pc-windows-msvc"),
-		filepath.Join(nmDir, "@openai", "codex-win32-x64", "vendor", "x86_64-pc-windows-msvc"),
+func (l launcher) findCodex(dir string, lookPath, resolveJS func(string) (string, error)) (string, bool) {
+	if l.js != "" {
+		// Node はリンク先の codex.js を基準に依存パッケージを探す。
+		js := expandScriptPath(l.js, dir)
+		if js == "" || resolveJS == nil {
+			return "", false
+		}
+		resolved, err := resolveJS(js)
+		if err != nil {
+			return "", false
+		}
+		if resolved != "" {
+			if p, ok := findCodexFromEntrypoint(resolved, lookPath); ok {
+				return p, true
+			}
+		}
 	}
-	for _, base := range bases {
-		if p, ok := findCodexInVendorBase(base, lookPath); ok {
-			return p, true
+	for part := range strings.SplitSeq(l.nodePath, ";") {
+		if nm := expandScriptPath(strings.TrimSpace(part), dir); nm != "" {
+			if p, ok := findCodexInNodeModules(nm, lookPath); ok {
+				return p, true
+			}
 		}
 	}
 	return "", false
+}
+
+func findCodexInNodeModules(nmDir string, lookPath func(string) (string, error)) (string, bool) {
+	nested := filepath.Join(nmDir, "@openai", "codex", "node_modules")
+	if p, ok := findPlatformCodex(nested, lookPath); ok {
+		return p, true
+	}
+	return findPlatformCodex(nmDir, lookPath)
+}
+
+func findPlatformCodex(nmDir string, lookPath func(string) (string, error)) (string, bool) {
+	return findCodexInVendorBase(filepath.Join(nmDir, "@openai", "codex-win32-x64", "vendor", "x86_64-pc-windows-msvc"), lookPath)
 }
 
 func findCodexInVendorBase(base string, lookPath func(string) (string, error)) (string, bool) {
@@ -99,74 +121,84 @@ func findCodexInVendorBase(base string, lookPath func(string) (string, error)) (
 
 func findCodexFromEntrypoint(jsPath string, lookPath func(string) (string, error)) (string, bool) {
 	pkgRoot := filepath.Dir(filepath.Dir(jsPath))
-	if p, ok := findCodexInVendorBase(filepath.Join(pkgRoot, "vendor", "x86_64-pc-windows-msvc"), lookPath); ok {
+	if p, ok := findPlatformCodex(filepath.Join(pkgRoot, "node_modules"), lookPath); ok {
 		return p, true
 	}
-	for cur := pkgRoot; ; {
-		nmDir := filepath.Join(cur, "node_modules")
-		if strings.EqualFold(filepath.Base(cur), "node_modules") {
-			nmDir = cur
-		}
-		if p, ok := findCodexInNodeModules(nmDir, lookPath); ok {
+	// @openai/codex と同じ node_modules への配置も許容し、無関係な上位は探さない。
+	nm := filepath.Dir(filepath.Dir(pkgRoot))
+	if strings.EqualFold(filepath.Base(nm), "node_modules") {
+		if p, ok := findPlatformCodex(nm, lookPath); ok {
 			return p, true
 		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
+	}
+	return findCodexInVendorBase(filepath.Join(pkgRoot, "vendor", "x86_64-pc-windows-msvc"), lookPath)
+}
+
+type launcher struct {
+	nodePath string
+	js       string
+}
+
+// pnpm の IF は両方の分岐に共通する設定・起動先だけを使い、条件式は評価しない。
+func parseLauncher(script string) launcher {
+	var result, left, right launcher
+	current := &result
+	depth := 0
+	for line := range strings.SplitSeq(script, "\n") {
+		line = strings.TrimPrefix(strings.TrimSpace(line), "@")
+		switch {
+		case strings.EqualFold(line, ") ELSE ("):
+			if depth == 1 {
+				current = &right
+			}
+		case strings.HasSuffix(line, "(") && strings.HasPrefix(strings.ToLower(line), "if "):
+			depth++
+			if depth == 1 {
+				left, right = launcher{}, launcher{}
+				current = &left
+			}
+		case line == ")" && depth > 0:
+			depth--
+			if depth == 0 {
+				current = &result
+				if left.nodePath != "" && strings.EqualFold(left.nodePath, right.nodePath) {
+					result.nodePath = left.nodePath
+				}
+				if left.js != "" && strings.EqualFold(left.js, right.js) {
+					result.js = left.js
+				}
+			}
+		case depth <= 1:
+			current.readLine(line)
+		}
+		if result.js != "" {
 			break
 		}
-		cur = parent
 	}
-	return "", false
+	return result
 }
 
-func scriptNodeModulesDirs(script, scriptDir string) []string {
-	var dirs []string
-	seen := make(map[string]struct{})
-	for _, line := range strings.Split(script, "\n") {
-		upper := strings.ToUpper(line)
-		idx := strings.Index(upper, "NODE_PATH=")
-		if idx < 0 {
-			continue
+func (l *launcher) readLine(line string) {
+	// npm は endLocal に続く最後のコマンドで Node を呼び出す。
+	if strings.HasPrefix(strings.ToLower(line), "endlocal & ") {
+		line = line[strings.LastIndex(line, "&")+1:]
+	}
+	// PowerShell の起動行では & に続いて Node とスクリプトを指定する。
+	line = strings.TrimPrefix(line, "& ")
+	args := splitScriptTokens(line)
+	if len(args) < 2 {
+		return
+	}
+	switch strings.ToLower(args[0]) {
+	case "set":
+		if name, value, ok := strings.Cut(args[1], "="); ok && strings.EqualFold(name, "NODE_PATH") {
+			l.nodePath = strings.TrimSuffix(value, ";%NODE_PATH%")
 		}
-		val := strings.TrimSpace(line[idx+len("NODE_PATH="):])
-		val = strings.Trim(val, `"'`)
-		for _, part := range strings.Split(val, ";") {
-			p := expandScriptPath(strings.Trim(strings.TrimSpace(part), `"'`), scriptDir)
-			if p == "" {
-				continue
-			}
-			key := strings.ToLower(p)
-			if _, ok := seen[key]; ok {
-				continue
-			}
-			seen[key] = struct{}{}
-			dirs = append(dirs, p)
+	case "node", "node.exe", "node$exe", "$basedir/node$exe", `%~dp0\node.exe`, `%dp0%\node.exe`, "%_prog%":
+		if strings.EqualFold(filepath.Base(args[1]), "codex.js") {
+			l.js = args[1]
 		}
 	}
-	return dirs
-}
-
-func scriptCodexJSPaths(script, scriptDir string) []string {
-	var paths []string
-	seen := make(map[string]struct{})
-	for _, line := range strings.Split(script, "\n") {
-		for _, tok := range splitScriptTokens(line) {
-			if !strings.HasSuffix(strings.ToLower(tok), "codex.js") {
-				continue
-			}
-			p := expandScriptPath(tok, scriptDir)
-			if p == "" {
-				continue
-			}
-			key := strings.ToLower(p)
-			if _, ok := seen[key]; ok {
-				continue
-			}
-			seen[key] = struct{}{}
-			paths = append(paths, p)
-		}
-	}
-	return paths
 }
 
 func splitScriptTokens(line string) []string {
@@ -204,22 +236,29 @@ func splitScriptTokens(line string) []string {
 	return tokens
 }
 
+// dev$tools や 100% のような名前と、未展開の変数を区別する。
+var scriptVariable = regexp.MustCompile(`(?i)%[^%\\/]+%|%~[a-z]*[0-9]|\$\{[^}]+\}|\$env:|(?:^|[\\/])\$[a-z_]`)
+
 func expandScriptPath(raw, scriptDir string) string {
 	if raw == "" {
 		return ""
 	}
-	prefix := scriptDir + string(filepath.Separator)
-	p := raw
-	for _, placeholder := range []string{"%~dp0", "%~DP0", "%dp0%", "%DP0%", "$basedir"} {
-		p = strings.ReplaceAll(p, placeholder, prefix)
+	for _, prefix := range []string{"%~dp0", "%dp0%", "$basedir"} {
+		if len(raw) > len(prefix) && strings.EqualFold(raw[:len(prefix)], prefix) {
+			if prefix == "$basedir" && raw[len(prefix)] != '/' && raw[len(prefix)] != '\\' {
+				return ""
+			}
+			raw = strings.TrimLeft(raw[len(prefix):], `\/`)
+			break
+		}
 	}
-	if strings.Contains(p, "%") || strings.Contains(p, "$") {
+	if scriptVariable.MatchString(raw) {
 		return ""
 	}
-	if !filepath.IsAbs(p) {
-		p = filepath.Join(scriptDir, p)
+	if !filepath.IsAbs(raw) {
+		return filepath.Join(scriptDir, raw)
 	}
-	return filepath.Clean(p)
+	return filepath.Clean(raw)
 }
 
 func readLimits(ctx context.Context) (limits, error) {

@@ -324,6 +324,128 @@ func TestResolveExecutable(t *testing.T) {
 		t.Fatalf("pnpm symlink codex.js: got=%q err=%v", got, err)
 	}
 
+	// リンク元・実体の上位や起動スクリプトの隣に別バージョンが残っていても選ばない。
+	platformExe := func(nm string) string {
+		return filepath.Join(nm, "@openai", "codex-win32-x64", "vendor", "x86_64-pc-windows-msvc", "bin", "codex.exe")
+	}
+	oldNM := filepath.Join(pnpmBinDir, "..", "node_modules")
+	oldExe := platformExe(oldNM)
+	localExe := platformExe(filepath.Join(pnpmBinDir, "node_modules"))
+	upperExe := platformExe(filepath.Join(pnpmStoreNM, "..", "..", "node_modules"))
+	oldJS := filepath.Join(oldNM, "@openai", "codex", "bin", "codex.js")
+	links := map[string]string{globalJS: storeJS, oldJS: oldJS}
+	resolve := func(cmd, script string, exes ...string) (string, error) {
+		table := map[string]string{"codex": cmd}
+		for _, exe := range exes {
+			table[exe] = exe
+		}
+		return resolveExecutable("windows", makeLook(table), func(p string) ([]byte, error) {
+			if p == cmd {
+				return []byte(script), nil
+			}
+			return nil, os.ErrNotExist
+		}, func(p string) (string, error) {
+			if target, ok := links[p]; ok {
+				return target, nil
+			}
+			return "", os.ErrNotExist
+		})
+	}
+	oldNode := `node "` + oldJS + `" %*`
+	oldSet := `@SET "NODE_PATH=` + oldNM + `"`
+	missing := `node "` + filepath.Join(oldNM, "@openai", "codex", "missing", "codex.js") + `" %*`
+	npmJS := filepath.Join(pnpmBinDir, "node_modules", "@openai", "codex", "bin", "codex.js")
+	links[npmJS] = npmJS
+	// Windows でファイルは存在するが、リンク先の絶対パスを取得できない場合。
+	unresolvedJS := filepath.Join(oldNM, "@openai", "codex", "bin", "linked", "codex.js")
+	links[unresolvedJS] = ""
+	links[filepath.Join(pnpmBinDir, "X", "bin", "codex.js")] = oldJS
+	npmLaunch := `endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & set PATHEXT=%PATHEXT:;.JS;=;% & "%_prog%"  "%dp0%\node_modules\@openai\codex\bin\codex.js" %*`
+
+	// pnpm の両分岐が同じ場所を指す場合は、環境変数や node.exe の有無に依存しない。
+	pnpmBlock := `@IF NOT DEFINED NODE_PATH (
+  @SET "NODE_PATH=` + pnpmStoreNM + `"
+) ELSE (
+  @SET "NODE_PATH=` + pnpmStoreNM + `;%NODE_PATH%"
+)
+@IF EXIST "%~dp0\node.exe" (
+  "%~dp0\node.exe"  "` + oldJS + `" %*
+) ELSE (
+  @SET PATHEXT=%PATHEXT:;.JS;=;%
+  node  "` + oldJS + `" %*
+)`
+	for _, tc := range []struct {
+		name   string
+		script string
+		exes   []string
+		want   string
+	}{
+		{"pnpm branch entrypoint", pnpmBlock, []string{oldExe, pnpmExe}, oldExe},
+		{"pnpm branch NODE_PATH", pnpmBlock, []string{pnpmExe}, pnpmExe},
+		{"link parent", scriptNoNodePath, []string{oldExe, pnpmExe}, pnpmExe},
+		{"shim neighbor", scriptNoNodePath, []string{localExe, pnpmExe}, pnpmExe},
+		{"stale NODE_PATH", oldSet + "\n" + scriptNoNodePath, []string{oldExe, pnpmExe}, pnpmExe},
+		{"unrelated parent", scriptNoNodePath, []string{oldExe, upperExe}, ""},
+		{"comments", "rem " + oldSet + "\n:: " + oldNode + "\n# " + oldNode, []string{oldExe}, ""},
+		{"echo", "echo " + oldSet + "\necho " + oldNode, []string{oldExe}, ""},
+		{"not a command", `set "BACKUP_NODE_PATH=` + oldNM + `"` + "\nnode other.js " + oldJS, []string{oldExe}, ""},
+		{"different branches", "if 1==2 (\n" + oldNode + "\n) else (\n" + missing + "\n)", []string{oldExe}, ""},
+		{"inactive inline", "if 1==2 " + oldNode, []string{oldExe}, ""},
+		{"inactive block", "@IF 1==2 (\r\n  " + oldSet + "\r\n  " + oldNode + "\r\n)", []string{oldExe}, ""},
+		{"existing junction with NODE_PATH", `@SET "NODE_PATH=` + pnpmStoreNM + `"` + "\n" + `node "` + unresolvedJS + `" %*`, []string{pnpmExe, oldExe}, pnpmExe},
+		{"missing entrypoint", missing, []string{oldExe}, ""},
+		{"missing with stale settings", oldSet + "\n" + missing, []string{oldExe, localExe}, ""},
+		{"npm launch", npmLaunch, []string{localExe}, localExe},
+		{"pnpm PowerShell", `& "node$exe" "$basedir/../global/v11/g/node_modules/@openai/codex/bin/codex.js" $args`, []string{pnpmExe}, pnpmExe},
+		{"unknown variable prefix", `node "$basedirX/bin/codex.js"`, []string{oldExe}, ""},
+		{"npm commented out", "rem " + npmLaunch, []string{localExe}, ""},
+		{"ignore inactive before valid", "rem " + oldNode + "\n" + scriptNoNodePath, []string{oldExe, pnpmExe}, pnpmExe},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := resolve(pnpmCmd, tc.script, tc.exes...)
+			var wantErr error
+			if tc.want == "" {
+				wantErr = errNotFound
+			}
+			if got != tc.want || !errors.Is(err, wantErr) {
+				t.Fatalf("got=%q err=%v want=%q", got, err, tc.want)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		dir   string
+		valid bool
+	}{
+		{"dev$tools", true},
+		{"100% ready", true},
+		{"%UNKNOWN%", false},
+		{"$UNKNOWN", false},
+		{"${UNKNOWN}", false},
+	} {
+		t.Run(tc.dir, func(t *testing.T) {
+			nm := filepath.Join(pnpmBinDir, tc.dir, "node_modules")
+			exe := platformExe(nm)
+			got, err := resolve(pnpmCmd, `@SET "NODE_PATH=`+nm+`"`, exe)
+			if tc.valid {
+				if err != nil || got != exe {
+					t.Fatalf("got=%q err=%v want=%q", got, err, exe)
+				}
+			} else if !errors.Is(err, errNotFound) || got != "" {
+				t.Fatalf("got=%q err=%v", got, err)
+			}
+		})
+	}
+
+	// 展開したスクリプトのディレクトリ名は再解釈しない。
+	specialDir := filepath.Join(pnpmBinDir, "dev$tools", "100%")
+	specialJS := filepath.Join(specialDir, "bin", "codex.js")
+	links[specialJS] = storeJS
+	got, err = resolve(filepath.Join(specialDir, "codex.cmd"), `node "%~dp0\bin\codex.js" %*`, pnpmExe)
+	if err != nil || got != pnpmExe {
+		t.Fatalf("literal script dir: got=%q err=%v", got, err)
+	}
+
 	// codex.exe フォールバック
 	got, err = resolveExecutable("windows", makeLook(map[string]string{"codex": cmdPath, "codex.exe": `C:\bin\codex.exe`}), noRead, noLink)
 	if err != nil || got != `C:\bin\codex.exe` {
