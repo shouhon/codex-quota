@@ -247,15 +247,17 @@ func TestResolveExecutable(t *testing.T) {
 			return "", exec.ErrNotFound
 		}
 	}
+	noRead := func(string) ([]byte, error) { return nil, os.ErrNotExist }
+	noLink := func(p string) (string, error) { return p, nil }
 
 	// 非Windowsはcodexをそのまま返す
-	got, err := resolveExecutable("linux", makeLook(map[string]string{"codex": "/usr/local/bin/codex"}))
+	got, err := resolveExecutable("linux", makeLook(map[string]string{"codex": "/usr/local/bin/codex"}), noRead, noLink)
 	if err != nil || got != "/usr/local/bin/codex" {
 		t.Fatalf("linux: got=%q err=%v", got, err)
 	}
 
 	// Windowsで大文字.EXEはそのまま返す
-	got, err = resolveExecutable("windows", makeLook(map[string]string{"codex": `C:\tools\CODEX.EXE`}))
+	got, err = resolveExecutable("windows", makeLook(map[string]string{"codex": `C:\tools\CODEX.EXE`}), noRead, noLink)
 	if err != nil || got != `C:\tools\CODEX.EXE` {
 		t.Fatalf("windows .EXE: got=%q err=%v", got, err)
 	}
@@ -264,26 +266,72 @@ func TestResolveExecutable(t *testing.T) {
 	npmDir := filepath.Join("C:", "npm")
 	cmdPath := filepath.Join(npmDir, "codex.cmd")
 	nestedBin := filepath.Join(npmDir, "node_modules", "@openai", "codex", "node_modules", "@openai", "codex-win32-x64", "vendor", "x86_64-pc-windows-msvc", "bin", "codex.exe")
-	got, err = resolveExecutable("windows", makeLook(map[string]string{"codex": cmdPath, nestedBin: nestedBin}))
+	got, err = resolveExecutable("windows", makeLook(map[string]string{"codex": cmdPath, nestedBin: nestedBin}), noRead, noLink)
 	if err != nil || got != nestedBin {
 		t.Fatalf("nested npm: got=%q err=%v", got, err)
 	}
 
 	// npmフラット(hoisted)配置
 	hoistedCodex := filepath.Join(npmDir, "node_modules", "@openai", "codex-win32-x64", "vendor", "x86_64-pc-windows-msvc", "codex", "codex.exe")
-	got, err = resolveExecutable("windows", makeLook(map[string]string{"codex": cmdPath, hoistedCodex: hoistedCodex}))
+	got, err = resolveExecutable("windows", makeLook(map[string]string{"codex": cmdPath, hoistedCodex: hoistedCodex}), noRead, noLink)
 	if err != nil || got != hoistedCodex {
 		t.Fatalf("hoisted npm: got=%q err=%v", got, err)
 	}
 
+	// pnpm配置（NODE_PATHから解決）
+	pnpmBinDir := filepath.Join(`C:\`, "scoop", "apps", "pnpm", "current", "bin")
+	pnpmCmd := filepath.Join(pnpmBinDir, "codex.cmd")
+	pnpmStoreNM := filepath.Join(`C:\`, "scoop", "persist", "pnpm", "store", "v11", "links", "@openai", "codex", "0.180.0", "hash", "node_modules")
+	pnpmExe := filepath.Join(pnpmStoreNM, "@openai", "codex-win32-x64", "vendor", "x86_64-pc-windows-msvc", "bin", "codex.exe")
+	pnpmScript := fmt.Sprintf("@SETLOCAL\r\n@SET \"NODE_PATH=%s;%s;%%NODE_PATH%%\"\r\nnode \"%%~dp0\\..\\global\\v11\\g\\node_modules\\@openai\\codex\\bin\\codex.js\" %%*\r\n",
+		filepath.Join(pnpmStoreNM, "@openai", "codex", "node_modules"), pnpmStoreNM)
+	got, err = resolveExecutable(
+		"windows",
+		makeLook(map[string]string{"codex": pnpmCmd, pnpmExe: pnpmExe}),
+		func(p string) ([]byte, error) {
+			if p == pnpmCmd {
+				return []byte(pnpmScript), nil
+			}
+			return nil, os.ErrNotExist
+		},
+		noLink,
+	)
+	if err != nil || got != pnpmExe {
+		t.Fatalf("pnpm NODE_PATH: got=%q err=%v", got, err)
+	}
+
+	// pnpm等の起動スクリプト（codex.jsのシンボリックリンク解決経由）
+	globalJS := filepath.Clean(filepath.Join(pnpmBinDir, "..", "global", "v11", "g", "node_modules", "@openai", "codex", "bin", "codex.js"))
+	storeJS := filepath.Join(pnpmStoreNM, "@openai", "codex", "bin", "codex.js")
+	scriptNoNodePath := "@SETLOCAL\r\nnode \"%~dp0\\..\\global\\v11\\g\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\r\n"
+	got, err = resolveExecutable(
+		"windows",
+		makeLook(map[string]string{"codex": pnpmCmd, pnpmExe: pnpmExe}),
+		func(p string) ([]byte, error) {
+			if p == pnpmCmd {
+				return []byte(scriptNoNodePath), nil
+			}
+			return nil, os.ErrNotExist
+		},
+		func(p string) (string, error) {
+			if p == globalJS {
+				return storeJS, nil
+			}
+			return p, nil
+		},
+	)
+	if err != nil || got != pnpmExe {
+		t.Fatalf("pnpm symlink codex.js: got=%q err=%v", got, err)
+	}
+
 	// codex.exe フォールバック
-	got, err = resolveExecutable("windows", makeLook(map[string]string{"codex": cmdPath, "codex.exe": `C:\bin\codex.exe`}))
+	got, err = resolveExecutable("windows", makeLook(map[string]string{"codex": cmdPath, "codex.exe": `C:\bin\codex.exe`}), noRead, noLink)
 	if err != nil || got != `C:\bin\codex.exe` {
 		t.Fatalf("fallback codex.exe: got=%q err=%v", got, err)
 	}
 
 	// 未検出
-	if _, err := resolveExecutable("windows", makeLook(map[string]string{})); !errors.Is(err, errNotFound) {
+	if _, err := resolveExecutable("windows", makeLook(map[string]string{}), noRead, noLink); !errors.Is(err, errNotFound) {
 		t.Fatalf("not found: err=%v", err)
 	}
 }

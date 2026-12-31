@@ -44,7 +44,7 @@ switch ($LASTEXITCODE) {
 
 ## 取得方法と制約
 
-[Codex app-server](https://developers.openai.com/codex/app-server/)を標準入出力経由で起動し、初期化のあとに `account/rateLimits/read` を1回呼び出します。Codex CLI 0.180.0で動作を確認しています。WindowsではPATH上の `codex.exe`、またはnpmでインストールしたCodex CLI配下の本体を使います。応答待ちは最大15秒、終了待ちは追加で最大1秒です。
+[Codex app-server](https://developers.openai.com/codex/app-server/)を標準入出力経由で起動し、初期化のあとに `account/rateLimits/read` を1回呼び出します。Codex CLI 0.180.0で動作を確認しています。WindowsではPATH上の `codex.exe`、またはnpm・pnpmなどでインストールしたCodex CLI配下の本体を使います。応答待ちは最大15秒、終了待ちは追加で最大1秒です。
 
 認証ファイルを直接読み書きすることはなく、会話の作成や推論の実行も行いません。ただし、Codex CLIによる通信は必要です。表示される数値には丸めや反映の遅れが生じる場合があります。また、並行処理や処理開始後の利用枠消費までは制御できません。
 
